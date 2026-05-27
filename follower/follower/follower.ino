@@ -16,26 +16,40 @@ const int pwmPin = 5;
 const int dirPin = 8;
 
 // Control parameters
-float Kp = 1.5;
-const int DEAD_BAND = 8;
-const int MIN_PWM = 90;
-const int MAX_PWM = 225;
+const float Kp = 1.05;
+const float Kd = 0.06;
+const int DEAD_BAND = 10;
+const int MIN_PWM = 65;
+const int MAX_PWM = 210;
+
+// Absolute command mapping.
+// Leader sends L:0 at open and L:1000 at closed.
+// Boot with the follower at the closed mechanical position so count 0
+// matches closed. Opening should move in the negative encoder direction.
+const long LEADER_CMD_OPEN = 0;
+const long LEADER_CMD_CLOSED = 1000;
+const long FOLLOWER_OPEN_COUNT = -1200;
+const long FOLLOWER_CLOSED_COUNT = 0;
+
+// Motion shaping to reduce twitch and overshoot.
+const float TARGET_ALPHA = 0.75;
+const float TARGET_SLEW_COUNTS_PER_SECOND = 6000.0;
+const unsigned long COMMAND_TIMEOUT_MS = 250;
 
 // Direction tuning
-bool INVERT_MOTOR_DIRECTION = false;
+bool INVERT_MOTOR_DIRECTION = true;
 bool INVERT_FOLLOWER_ENCODER = false;
-
-// Scale between leader and follower encoder counts
-float FOLLOWER_PER_LEADER = -1.5;
 
 volatile long followerCount = 0;
 volatile byte lastState = 0;
 
-long leaderCount = 0;
-
-bool initialized = false;
-long leaderZero = 0;
-long followerZero = 0;
+long leaderCommand = LEADER_CMD_OPEN;
+long targetFollowerRaw = FOLLOWER_OPEN_COUNT;
+float targetFollowerFiltered = FOLLOWER_OPEN_COUNT;
+bool receivedLeaderCommand = false;
+unsigned long lastLeaderCommandTime = 0;
+unsigned long lastControlTime = 0;
+long lastFollowerForVelocity = 0;
 
 const int8_t deltaTable[16] = {
   0, -1,  1,  0,
@@ -53,6 +67,14 @@ float forceLevel = 0.0;
 
 char rxBuffer[32];
 byte rxIndex = 0;
+
+long roundedFloatToLong(float value) {
+  if (value >= 0.0) {
+    return (long)(value + 0.5);
+  }
+
+  return (long)(value - 0.5);
+}
 
 void updateFollowerEncoder() {
   byte a = digitalRead(ENC_A);
@@ -96,23 +118,40 @@ void updateForceSensor() {
 
 void parseLeaderLine(char *line) {
   // Expected format from leader:
-  // L:count
-  // example: L:1234
+  // L:absoluteCommand
+  // example: L:438
 
   if (line[0] != 'L' || line[1] != ':') return;
 
-  leaderCount = atol(line + 2);
+  char *end = NULL;
+  long parsedCommand = strtol(line + 2, &end, 10);
+  if (*end != '\0') return;
+  if (parsedCommand < LEADER_CMD_OPEN || parsedCommand > LEADER_CMD_CLOSED) return;
 
-  if (!initialized) {
+  leaderCommand = parsedCommand;
+  targetFollowerRaw = map(
+    leaderCommand,
+    LEADER_CMD_OPEN,
+    LEADER_CMD_CLOSED,
+    FOLLOWER_OPEN_COUNT,
+    FOLLOWER_CLOSED_COUNT
+  );
+  targetFollowerRaw = constrain(
+    targetFollowerRaw,
+    min(FOLLOWER_OPEN_COUNT, FOLLOWER_CLOSED_COUNT),
+    max(FOLLOWER_OPEN_COUNT, FOLLOWER_CLOSED_COUNT)
+  );
+  lastLeaderCommandTime = millis();
+
+  if (!receivedLeaderCommand) {
+    targetFollowerFiltered = targetFollowerRaw;
     noInterrupts();
-    long currentFollower = followerCount;
+    lastFollowerForVelocity = followerCount;
     interrupts();
+    lastControlTime = millis();
+    receivedLeaderCommand = true;
 
-    leaderZero = leaderCount;
-    followerZero = currentFollower;
-    initialized = true;
-
-    Serial.println("Initialized zero positions");
+    Serial.println("Received first absolute leader command");
   }
 }
 
@@ -143,7 +182,7 @@ void sendForceToLeader() {
 
 void setup() {
   Serial.begin(115200);
-  linkSerial.begin(9600);
+  linkSerial.begin(38400);
 
   pinMode(ENC_A, INPUT_PULLUP);
   pinMode(ENC_B, INPUT_PULLUP);
@@ -165,28 +204,52 @@ void setup() {
 
   Serial.println("Follower teleop + force feedback started");
   Serial.println("Waiting for leader data...");
+  Serial.println("Absolute follower control enabled");
+  Serial.print("Follower open count = ");
+  Serial.println(FOLLOWER_OPEN_COUNT);
+  Serial.print("Follower closed count = ");
+  Serial.println(FOLLOWER_CLOSED_COUNT);
 }
 
 void loop() {
   updateForceSensor();
   readLeaderFromLink();
 
-  if (!initialized) {
+  unsigned long now = millis();
+
+  if (!receivedLeaderCommand || now - lastLeaderCommandTime > COMMAND_TIMEOUT_MS) {
     analogWrite(pwmPin, 0);
+    noInterrupts();
+    lastFollowerForVelocity = followerCount;
+    interrupts();
+    lastControlTime = now;
   } else {
     noInterrupts();
     long currentFollower = followerCount;
     interrupts();
 
-    long leaderDelta = leaderCount - leaderZero;
-    long targetFollower = followerZero + (long)(leaderDelta * FOLLOWER_PER_LEADER);
+    float dt = (now - lastControlTime) / 1000.0;
+    if (dt <= 0.0) dt = 0.001;
 
+    float maxTargetStep = TARGET_SLEW_COUNTS_PER_SECOND * dt;
+    float targetStep = targetFollowerRaw - targetFollowerFiltered;
+    targetStep = constrain(targetStep, -maxTargetStep, maxTargetStep);
+    float slewedTarget = targetFollowerFiltered + targetStep;
+    targetFollowerFiltered =
+      TARGET_ALPHA * slewedTarget +
+      (1.0 - TARGET_ALPHA) * targetFollowerFiltered;
+
+    long targetFollower = roundedFloatToLong(targetFollowerFiltered);
     long error = targetFollower - currentFollower;
+    float followerVelocity = (currentFollower - lastFollowerForVelocity) / dt;
 
     int pwm = 0;
 
     if (abs(error) > DEAD_BAND) {
-      pwm = (int)(Kp * abs(error));
+      float directionSign = (error > 0) ? 1.0 : -1.0;
+      float velocityTowardTarget = followerVelocity * directionSign;
+      float pwmCommand = Kp * abs(error) - Kd * velocityTowardTarget;
+      pwm = (int)constrain(pwmCommand, 0.0, (float)MAX_PWM);
 
       if (pwm > 0 && pwm < MIN_PWM) {
         pwm = MIN_PWM;
@@ -206,10 +269,16 @@ void loop() {
       analogWrite(pwmPin, 0);
     }
 
+    lastFollowerForVelocity = currentFollower;
+    lastControlTime = now;
+
     static unsigned long lastPrint = 0;
     if (millis() - lastPrint >= 100) {
-      Serial.print("leader = ");
-      Serial.print(leaderCount);
+      Serial.print("leaderCmd = ");
+      Serial.print(leaderCommand);
+
+      Serial.print(" | rawTarget = ");
+      Serial.print(targetFollowerRaw);
 
       Serial.print(" | target = ");
       Serial.print(targetFollower);
@@ -219,6 +288,9 @@ void loop() {
 
       Serial.print(" | error = ");
       Serial.print(error);
+
+      Serial.print(" | velocity = ");
+      Serial.print(followerVelocity, 1);
 
       Serial.print(" | pwm = ");
       Serial.print(pwm);
