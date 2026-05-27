@@ -25,6 +25,7 @@ const long LEADER_CLOSED_COUNT = 0;
 // closed -> 1000
 const long LEADER_CMD_OPEN = 0;
 const long LEADER_CMD_CLOSED = 1000;
+const int LEADER_SEND_DEADBAND_COUNTS = 2;
 
 // Encoder state
 volatile long leaderCount = 0;
@@ -39,34 +40,23 @@ const int8_t deltaTable[16] = {
 
 // Force feedback variables received from follower
 int followerFsrRaw = 1000;
-float followerForceLevel = 0.0;  // 0.0 to 1.0
+bool followerContact = false;
 bool receivedForcePacket = false;
 
-// Smoothed force level
-float smoothedForceLevel = 0.0;
-const float FORCE_ALPHA = 0.18;
-
-// Haptic feedback tuning
+// Virtual wall haptic feedback tuning
 const bool USE_FORCE = true;
-const float FORCE_THRESHOLD = 0.02;
-const float FORCE_RELEASE_THRESHOLD = 0.008;
-const float FORCE_GAIN = 1.05;
-const float FORCE_RESPONSE_EXPONENT = 0.40;
+const int WALL_DEADBAND_COUNTS = 0;
+const int WALL_RELEASE_OPEN_COUNTS = 25;
+const byte WALL_CONTACT_CONFIRM_COUNT = 3;
+const byte WALL_NO_CONTACT_RELEASE_COUNT = 20;
+const float WALL_CONTACT_LATENCY_COMP_MS = 35.0;
+const float WALL_KP = 14.0;
+const float WALL_KD = 0.55;
+const int MIN_WALL_PWM = 120;
+const int MAX_WALL_PWM = 255;
 
-const int MIN_FEEDBACK_PWM = 55;
-const int MAX_FEEDBACK_PWM = 190;
-const float FEEDBACK_PWM_SLEW_PER_SECOND = 700.0;
-
-// Flip this if the leader motor helps your motion instead of resisting it
+// Flip this if the wall helps you close instead of resisting closing.
 bool INVERT_FORCE_DIRECTION = true;
-
-// Velocity damping for leader-side haptics.
-// If damping makes the oscillation worse, flip INVERT_DAMPING_DIRECTION.
-const bool USE_LEADER_DAMPING = true;
-const bool DAMPING_CAN_REVERSE_MOTOR = false;
-const float LEADER_KD = 0.10;
-const int MAX_DAMPING_PWM = 55;
-bool INVERT_DAMPING_DIRECTION = false;
 
 // Hapkit geometry parameters
 const double rh = 0.090;  // handle radius [m]
@@ -83,12 +73,15 @@ double feedbackDuty = 0.0;
 double motorTorqueCmd = 0.0;  // estimated motor pulley torque [N*m]
 double handleForceCmd = 0.0;  // estimated handle force [N]
 float leaderVelocityCountsPerSecond = 0.0;
-float feedbackPwmCommand = 0.0;
 unsigned long lastFeedbackTime = 0;
-unsigned long lastFeedbackCommandTime = 0;
 long lastFeedbackLeaderCount = 0;
 bool feedbackTimingInitialized = false;
-bool forceFeedbackActive = false;
+bool virtualWallActive = false;
+long virtualWallCount = 0;
+byte wallContactStreak = 0;
+byte wallNoContactStreak = 0;
+long heldCommandRawCount = LEADER_CLOSED_COUNT;
+bool heldCommandInitialized = false;
 
 char rxBuffer[32];
 byte rxIndex = 0;
@@ -132,8 +125,8 @@ float getLeaderNormalized(long rawCount) {
 
 void parseForceLine(char *line) {
   // Expected format from follower:
-  // F:fsrRaw,forceMilli
-  // example: F:650,438
+  // F:fsrRaw,contact
+  // example: F:650,1
 
   if (line[0] != 'F' || line[1] != ':') return;
 
@@ -149,10 +142,9 @@ void parseForceLine(char *line) {
   if (*fsrEnd != '\0' || *forceEnd != '\0') return;
 
   followerFsrRaw = constrain(parsedFsrRaw, 0, 1023);
-  int forceMilli = constrain(parsedForceMilli, 0, 1000);
+  int contactValue = constrain(parsedForceMilli, 0, 1);
 
-  followerForceLevel = forceMilli / 1000.0;
-  followerForceLevel = constrain(followerForceLevel, 0.0, 1.0);
+  followerContact = (contactValue == 1);
   receivedForcePacket = true;
 }
 
@@ -178,13 +170,17 @@ void stopForceFeedback() {
   feedbackDuty = 0.0;
   motorTorqueCmd = 0.0;
   handleForceCmd = 0.0;
-  feedbackPwmCommand = 0.0;
-  lastFeedbackCommandTime = millis();
-  forceFeedbackActive = false;
+}
+
+void clearVirtualWall() {
+  virtualWallActive = false;
+  wallContactStreak = 0;
+  wallNoContactStreak = 0;
+  stopForceFeedback();
 }
 
 void applySignedMotorCommand(float signedPwm) {
-  int pwm = (int)constrain(fabs(signedPwm), 0.0, (float)MAX_FEEDBACK_PWM);
+  int pwm = (int)constrain(fabs(signedPwm), 0.0, (float)MAX_WALL_PWM);
 
   if (pwm <= 0) {
     analogWrite(pwmPin, 0);
@@ -213,8 +209,8 @@ void updateLeaderVelocity(long rawCount) {
 
   float measuredVelocity = (rawCount - lastFeedbackLeaderCount) / dt;
   leaderVelocityCountsPerSecond =
-    0.25 * measuredVelocity +
-    0.75 * leaderVelocityCountsPerSecond;
+    0.60 * measuredVelocity +
+    0.40 * leaderVelocityCountsPerSecond;
 
   lastFeedbackLeaderCount = rawCount;
   lastFeedbackTime = now;
@@ -224,8 +220,7 @@ void applyForceFeedback(long rawCount) {
   updateLeaderVelocity(rawCount);
 
   if (!USE_FORCE) {
-    stopForceFeedback();
-    smoothedForceLevel = 0.0;
+    clearVirtualWall();
     return;
   }
 
@@ -234,83 +229,53 @@ void applyForceFeedback(long rawCount) {
     return;
   }
 
-  // Smooth received force level
-  smoothedForceLevel =
-    FORCE_ALPHA * followerForceLevel +
-    (1.0 - FORCE_ALPHA) * smoothedForceLevel;
-
   feedbackDuty = 0.0;
   motorTorqueCmd = 0.0;
   handleForceCmd = 0.0;
 
-  if (forceFeedbackActive) {
-    if (smoothedForceLevel < FORCE_RELEASE_THRESHOLD) {
-      stopForceFeedback();
-      return;
-    }
-  } else if (smoothedForceLevel > FORCE_THRESHOLD) {
-    forceFeedbackActive = true;
+  if (followerContact) {
+    if (wallContactStreak < 255) wallContactStreak++;
+    wallNoContactStreak = 0;
+  } else {
+    if (wallNoContactStreak < 255) wallNoContactStreak++;
+    wallContactStreak = 0;
   }
 
-  if (forceFeedbackActive) {
-    float forceCommand =
-      (smoothedForceLevel - FORCE_THRESHOLD) /
-      (1.0 - FORCE_THRESHOLD);
-    forceCommand = constrain(forceCommand, 0.0, 1.0);
-    forceCommand = pow(forceCommand, FORCE_RESPONSE_EXPONENT);
-    forceCommand = constrain(forceCommand * FORCE_GAIN, 0.0, 1.0);
+  if (!virtualWallActive && wallContactStreak >= WALL_CONTACT_CONFIRM_COUNT) {
+    float closingVelocity =
+      leaderVelocityCountsPerSecond > 0.0 ? leaderVelocityCountsPerSecond : 0.0;
+    long latencyCompCounts =
+      (long)(closingVelocity * WALL_CONTACT_LATENCY_COMP_MS / 1000.0);
+    virtualWallCount = rawCount - latencyCompCounts;
+    virtualWallCount = constrain(virtualWallCount, LEADER_OPEN_COUNT, LEADER_CLOSED_COUNT);
+    virtualWallActive = true;
+  } else if (
+    virtualWallActive &&
+    (
+      rawCount < virtualWallCount - WALL_RELEASE_OPEN_COUNTS ||
+      wallNoContactStreak >= WALL_NO_CONTACT_RELEASE_COUNT
+    )
+  ) {
+    clearVirtualWall();
+    return;
+  }
 
-    float targetForcePwm = forceCommand * MAX_FEEDBACK_PWM;
+  long penetrationCounts = rawCount - virtualWallCount;
 
-    if (targetForcePwm > 0.0 && targetForcePwm < MIN_FEEDBACK_PWM) {
-      targetForcePwm = MIN_FEEDBACK_PWM;
+  if (virtualWallActive && penetrationCounts > WALL_DEADBAND_COUNTS) {
+    float closingVelocity =
+      leaderVelocityCountsPerSecond > 0.0 ? leaderVelocityCountsPerSecond : 0.0;
+    float pwmCommand =
+      WALL_KP * (penetrationCounts - WALL_DEADBAND_COUNTS) +
+      WALL_KD * closingVelocity;
+    pwmCommand = constrain(pwmCommand, 0.0, (float)MAX_WALL_PWM);
+
+    if (pwmCommand > 0.0 && pwmCommand < MIN_WALL_PWM) {
+      pwmCommand = MIN_WALL_PWM;
     }
 
-    unsigned long now = millis();
-    float dt = (now - lastFeedbackCommandTime) / 1000.0;
-    if (dt <= 0.0) dt = 0.001;
-    lastFeedbackCommandTime = now;
-
-    float maxStep = FEEDBACK_PWM_SLEW_PER_SECOND * dt;
-    float pwmStep = targetForcePwm - feedbackPwmCommand;
-    pwmStep = constrain(pwmStep, -maxStep, maxStep);
-    feedbackPwmCommand += pwmStep;
-
-    float forceSign = INVERT_FORCE_DIRECTION ? 1.0 : -1.0;
-    float signedPwm = forceSign * feedbackPwmCommand;
-
-    if (USE_LEADER_DAMPING) {
-      float dampingPwm =
-        constrain(
-          LEADER_KD * fabs(leaderVelocityCountsPerSecond),
-          0.0,
-          (float)MAX_DAMPING_PWM
-        );
-      float dampingSign = leaderVelocityCountsPerSecond >= 0.0 ? -1.0 : 1.0;
-
-      if (INVERT_DAMPING_DIRECTION) {
-        dampingSign = -dampingSign;
-      }
-
-      float dampingSignedPwm = dampingSign * dampingPwm;
-
-      if (DAMPING_CAN_REVERSE_MOTOR) {
-        signedPwm += dampingSignedPwm;
-      } else {
-        float velocityAlongForce =
-          leaderVelocityCountsPerSecond * forceSign;
-
-        if (velocityAlongForce > 0.0) {
-          float dampedMagnitude =
-            constrain(
-              feedbackPwmCommand - dampingPwm,
-              0.0,
-              (float)MAX_FEEDBACK_PWM
-            );
-          signedPwm = forceSign * dampedMagnitude;
-        }
-      }
-    }
+    float wallSign = INVERT_FORCE_DIRECTION ? 1.0 : -1.0;
+    float signedPwm = wallSign * pwmCommand;
 
     applySignedMotorCommand(signedPwm);
 
@@ -363,20 +328,33 @@ void loop() {
   long rawCount = leaderCount;
   interrupts();
 
-  // 3. Convert leader raw count to normalized command
-  long leaderCmd = getLeaderCommand(rawCount);
-  float leaderNorm = getLeaderNormalized(rawCount);
+  // 3. Apply virtual wall haptic feedback to leader motor
+  applyForceFeedback(rawCount);
 
-  // 4. Send normalized leader position to follower
+  // 4. Clamp position command at the wall so the follower does not keep
+  // closing after contact is detected.
+  long commandRawCount = rawCount;
+  if (virtualWallActive && rawCount > virtualWallCount) {
+    commandRawCount = virtualWallCount;
+  }
+
+  if (!heldCommandInitialized) {
+    heldCommandRawCount = commandRawCount;
+    heldCommandInitialized = true;
+  } else if (abs(commandRawCount - heldCommandRawCount) >= LEADER_SEND_DEADBAND_COUNTS) {
+    heldCommandRawCount = commandRawCount;
+  }
+
+  long leaderCmd = getLeaderCommand(heldCommandRawCount);
+  float leaderNorm = getLeaderNormalized(heldCommandRawCount);
+
+  // 5. Send normalized leader position to follower
   static unsigned long lastSend = 0;
   if (millis() - lastSend >= 10) {
     linkSerial.print("L:");
     linkSerial.println(leaderCmd);
     lastSend = millis();
   }
-
-  // 5. Apply force feedback to leader motor
-  applyForceFeedback(rawCount);
 
   // 6. Print debug info
   static unsigned long lastPrint = 0;
@@ -387,23 +365,38 @@ void loop() {
     Serial.print(" | leaderCmd = ");
     Serial.print(leaderCmd);
 
+    Serial.print(" | commandRaw = ");
+    Serial.print(commandRawCount);
+
+    Serial.print(" | heldCommandRaw = ");
+    Serial.print(heldCommandRawCount);
+
     Serial.print(" | leaderNorm = ");
     Serial.print(leaderNorm, 3);
 
     Serial.print(" | fsrRaw = ");
     Serial.print(followerFsrRaw);
 
-    Serial.print(" | forceLevel = ");
-    Serial.print(followerForceLevel, 3);
+    Serial.print(" | contact = ");
+    Serial.print(followerContact);
 
-    Serial.print(" | smoothForceLevel = ");
-    Serial.print(smoothedForceLevel, 3);
+    Serial.print(" | wallActive = ");
+    Serial.print(virtualWallActive);
+
+    Serial.print(" | contactStreak = ");
+    Serial.print(wallContactStreak);
+
+    Serial.print(" | noContactStreak = ");
+    Serial.print(wallNoContactStreak);
+
+    Serial.print(" | wallCount = ");
+    Serial.print(virtualWallCount);
+
+    Serial.print(" | penetration = ");
+    Serial.print(rawCount - virtualWallCount);
 
     Serial.print(" | feedbackPWM = ");
     Serial.print(feedbackPWM);
-
-    Serial.print(" | forceActive = ");
-    Serial.print(forceFeedbackActive);
 
     Serial.print(" | leaderVelocity = ");
     Serial.print(leaderVelocityCountsPerSecond, 1);

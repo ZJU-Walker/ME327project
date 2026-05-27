@@ -18,8 +18,9 @@ const int dirPin = 8;
 // Control parameters
 const float Kp = 1.05;
 const float Kd = 0.06;
-const int DEAD_BAND = 10;
-const int MIN_PWM = 65;
+const int MOVE_START_BAND = 28;
+const int MOVE_STOP_BAND = 8;
+const int MIN_PWM = 50;
 const int MAX_PWM = 210;
 
 // Absolute command mapping.
@@ -30,10 +31,12 @@ const long LEADER_CMD_OPEN = 0;
 const long LEADER_CMD_CLOSED = 1000;
 const long FOLLOWER_OPEN_COUNT = -1200;
 const long FOLLOWER_CLOSED_COUNT = 0;
+const int LEADER_CMD_DEADBAND = 4;
 
 // Motion shaping to reduce twitch and overshoot.
 const float TARGET_ALPHA = 0.75;
 const float TARGET_SLEW_COUNTS_PER_SECOND = 6000.0;
+const float TARGET_SNAP_COUNTS = 2.0;
 const unsigned long COMMAND_TIMEOUT_MS = 250;
 
 // Direction tuning
@@ -50,6 +53,7 @@ bool receivedLeaderCommand = false;
 unsigned long lastLeaderCommandTime = 0;
 unsigned long lastControlTime = 0;
 long lastFollowerForVelocity = 0;
+bool followerMotorActive = false;
 
 const int8_t deltaTable[16] = {
   0, -1,  1,  0,
@@ -58,12 +62,17 @@ const int8_t deltaTable[16] = {
   0,  1, -1,  0
 };
 
-// FSR calibration values
-const int FSR_NO_PRESS = 1000;
-const int FSR_HARD_PRESS = 200;
+// Binary contact detection.
+// With INPUT_PULLUP, no contact is high ADC and contact is lower ADC.
+const int CONTACT_RAW_THRESHOLD = 850;
+const byte CONTACT_WINDOW_SIZE = 4;
+const byte CONTACT_ON_COUNT = 2;
 
 int fsrRaw = 1000;
-float forceLevel = 0.0;
+bool contactDetected = false;
+byte contactWindow[CONTACT_WINDOW_SIZE];
+byte contactWindowIndex = 0;
+byte contactWindowSum = 0;
 
 char rxBuffer[32];
 byte rxIndex = 0;
@@ -96,7 +105,7 @@ void updateFollowerEncoder() {
 
 int readFSRRaw() {
   long sum = 0;
-  const int N = 10;
+  const int N = 2;
 
   for (int i = 0; i < N; i++) {
     sum += analogRead(FSR_PIN);
@@ -108,12 +117,18 @@ int readFSRRaw() {
 void updateForceSensor() {
   fsrRaw = readFSRRaw();
 
-  int clippedFSR = constrain(fsrRaw, FSR_HARD_PRESS, FSR_NO_PRESS);
+  byte contactSample = (fsrRaw <= CONTACT_RAW_THRESHOLD) ? 1 : 0;
 
-  forceLevel = (float)(FSR_NO_PRESS - clippedFSR) /
-               (float)(FSR_NO_PRESS - FSR_HARD_PRESS);
+  contactWindowSum -= contactWindow[contactWindowIndex];
+  contactWindow[contactWindowIndex] = contactSample;
+  contactWindowSum += contactSample;
 
-  forceLevel = constrain(forceLevel, 0.0, 1.0);
+  contactWindowIndex++;
+  if (contactWindowIndex >= CONTACT_WINDOW_SIZE) {
+    contactWindowIndex = 0;
+  }
+
+  contactDetected = (contactWindowSum >= CONTACT_ON_COUNT);
 }
 
 void parseLeaderLine(char *line) {
@@ -127,6 +142,14 @@ void parseLeaderLine(char *line) {
   long parsedCommand = strtol(line + 2, &end, 10);
   if (*end != '\0') return;
   if (parsedCommand < LEADER_CMD_OPEN || parsedCommand > LEADER_CMD_CLOSED) return;
+
+  if (
+    receivedLeaderCommand &&
+    abs(parsedCommand - leaderCommand) < LEADER_CMD_DEADBAND
+  ) {
+    lastLeaderCommandTime = millis();
+    return;
+  }
 
   leaderCommand = parsedCommand;
   targetFollowerRaw = map(
@@ -172,12 +195,10 @@ void readLeaderFromLink() {
 }
 
 void sendForceToLeader() {
-  int forceMilli = (int)(forceLevel * 1000.0);
-
   linkSerial.print("F:");
   linkSerial.print(fsrRaw);
   linkSerial.print(",");
-  linkSerial.println(forceMilli);
+  linkSerial.println(contactDetected ? 1 : 0);
 }
 
 void setup() {
@@ -233,11 +254,15 @@ void loop() {
 
     float maxTargetStep = TARGET_SLEW_COUNTS_PER_SECOND * dt;
     float targetStep = targetFollowerRaw - targetFollowerFiltered;
-    targetStep = constrain(targetStep, -maxTargetStep, maxTargetStep);
-    float slewedTarget = targetFollowerFiltered + targetStep;
-    targetFollowerFiltered =
-      TARGET_ALPHA * slewedTarget +
-      (1.0 - TARGET_ALPHA) * targetFollowerFiltered;
+    if (fabs(targetStep) <= TARGET_SNAP_COUNTS) {
+      targetFollowerFiltered = targetFollowerRaw;
+    } else {
+      targetStep = constrain(targetStep, -maxTargetStep, maxTargetStep);
+      float slewedTarget = targetFollowerFiltered + targetStep;
+      targetFollowerFiltered =
+        TARGET_ALPHA * slewedTarget +
+        (1.0 - TARGET_ALPHA) * targetFollowerFiltered;
+    }
 
     long targetFollower = roundedFloatToLong(targetFollowerFiltered);
     long error = targetFollower - currentFollower;
@@ -245,7 +270,15 @@ void loop() {
 
     int pwm = 0;
 
-    if (abs(error) > DEAD_BAND) {
+    if (followerMotorActive) {
+      if (abs(error) <= MOVE_STOP_BAND) {
+        followerMotorActive = false;
+      }
+    } else if (abs(error) >= MOVE_START_BAND) {
+      followerMotorActive = true;
+    }
+
+    if (followerMotorActive) {
       float directionSign = (error > 0) ? 1.0 : -1.0;
       float velocityTowardTarget = followerVelocity * directionSign;
       float pwmCommand = Kp * abs(error) - Kd * velocityTowardTarget;
@@ -295,19 +328,25 @@ void loop() {
       Serial.print(" | pwm = ");
       Serial.print(pwm);
 
+      Serial.print(" | motorActive = ");
+      Serial.print(followerMotorActive);
+
       Serial.print(" | fsrRaw = ");
       Serial.print(fsrRaw);
 
-      Serial.print(" | forceLevel = ");
-      Serial.println(forceLevel, 3);
+      Serial.print(" | contactWindow = ");
+      Serial.print(contactWindowSum);
+
+      Serial.print(" | contact = ");
+      Serial.println(contactDetected);
 
       lastPrint = millis();
     }
   }
 
-  // Send force back to leader at 20 Hz
+  // Send binary contact back to leader at 200 Hz
   static unsigned long lastForceSend = 0;
-  if (millis() - lastForceSend >= 50) {
+  if (millis() - lastForceSend >= 5) {
     sendForceToLeader();
     lastForceSend = millis();
   }
