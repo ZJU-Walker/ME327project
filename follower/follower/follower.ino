@@ -18,7 +18,7 @@ const int dirPin = 8;
 // Control parameters
 const float Kp = 1.05;
 const float Kd = 0.06;
-const int MOVE_START_BAND = 28;
+const int MOVE_START_BAND = 20;
 const int MOVE_STOP_BAND = 8;
 const int MIN_PWM = 50;
 const int MAX_PWM = 210;
@@ -64,7 +64,7 @@ const int8_t deltaTable[16] = {
 
 // Binary contact detection.
 // With INPUT_PULLUP, no contact is high ADC and contact is lower ADC.
-const int CONTACT_RAW_THRESHOLD = 850;
+const int CONTACT_RAW_THRESHOLD = 920;
 const byte CONTACT_WINDOW_SIZE = 4;
 const byte CONTACT_ON_COUNT = 2;
 

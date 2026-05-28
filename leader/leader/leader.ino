@@ -18,7 +18,7 @@ const int dirPin = 8;
 // ===============================
 // From your measurement:
 const long LEADER_OPEN_COUNT = -370;
-const long LEADER_CLOSED_COUNT = 0;
+const long LEADER_CLOSED_COUNT = -100;
 
 // Send normalized leader command to follower
 // open -> 0
@@ -50,7 +50,9 @@ const int WALL_RELEASE_OPEN_COUNTS = 25;
 const byte WALL_CONTACT_CONFIRM_COUNT = 3;
 const byte WALL_NO_CONTACT_RELEASE_COUNT = 20;
 const float WALL_CONTACT_LATENCY_COMP_MS = 35.0;
-const float WALL_KP = 14.0;
+// const float WALL_KP = 14.0;
+// const float WALL_KD = 0.55;
+const float WALL_KP = 4.0;
 const float WALL_KD = 0.55;
 const int MIN_WALL_PWM = 120;
 const int MAX_WALL_PWM = 255;
