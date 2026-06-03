@@ -1,7 +1,6 @@
 #include <SoftwareSerial.h>
 #include <math.h>
 
-// Communication with follower
 // Leader receives force on D10, sends position on D11
 SoftwareSerial linkSerial(10, 11);  // RX=D10, TX=D11
 
@@ -13,10 +12,7 @@ const byte ENC_B = 3;
 const int pwmPin = 5;
 const int dirPin = 8;
 
-// ===============================
-// New leader motor calibration
-// ===============================
-// From your measurement:
+// Leader motor calibration 
 const long LEADER_OPEN_COUNT = -370;
 const long LEADER_CLOSED_COUNT = -100;
 
@@ -26,6 +22,13 @@ const long LEADER_CLOSED_COUNT = -100;
 const long LEADER_CMD_OPEN = 0;
 const long LEADER_CMD_CLOSED = 1000;
 const int LEADER_SEND_DEADBAND_COUNTS = 2;
+
+// Logging modes.
+const bool CSV_LOGGING = true;
+const bool PLOTTER_MODE = false;
+const unsigned long LOG_INTERVAL_MS = 100;
+const long FOLLOWER_LOG_OPEN_COUNT = -1200;
+const long FOLLOWER_LOG_CLOSED_COUNT = 0;
 
 // Encoder state
 volatile long leaderCount = 0;
@@ -42,22 +45,22 @@ const int8_t deltaTable[16] = {
 int followerFsrRaw = 1000;
 bool followerContact = false;
 bool receivedForcePacket = false;
+long followerCountRemote = 0;
+long followerTargetRemote = 0;
+long followerErrorRemote = 0;
+int followerPwmRemote = 0;
 
 // Virtual wall haptic feedback tuning
-const bool USE_FORCE = true;
+const bool USE_FORCE = false;
 const int WALL_DEADBAND_COUNTS = 0;
 const int WALL_RELEASE_OPEN_COUNTS = 25;
 const byte WALL_CONTACT_CONFIRM_COUNT = 3;
 const byte WALL_NO_CONTACT_RELEASE_COUNT = 20;
 const float WALL_CONTACT_LATENCY_COMP_MS = 35.0;
-// const float WALL_KP = 14.0;
-// const float WALL_KD = 0.55;
 const float WALL_KP = 4.0;
 const float WALL_KD = 0.55;
 const int MIN_WALL_PWM = 120;
 const int MAX_WALL_PWM = 255;
-
-// Flip this if the wall helps you close instead of resisting closing.
 bool INVERT_FORCE_DIRECTION = true;
 
 // Hapkit geometry parameters
@@ -66,8 +69,6 @@ const double rp = 0.009;  // motor pulley radius [m]
 const double rs = 0.070;  // sector pulley radius [m]
 
 // Hapkit motor model:
-// duty = sqrt(abs(Tp) / 0.0183)
-// so Tp = 0.0183 * duty^2
 const double MOTOR_TORQUE_CONSTANT_MODEL = 0.0183;
 
 int feedbackPWM = 0;
@@ -85,7 +86,7 @@ byte wallNoContactStreak = 0;
 long heldCommandRawCount = LEADER_CLOSED_COUNT;
 bool heldCommandInitialized = false;
 
-char rxBuffer[32];
+char rxBuffer[64];
 byte rxIndex = 0;
 
 void updateLeaderEncoder() {
@@ -125,10 +126,17 @@ float getLeaderNormalized(long rawCount) {
   return constrain(normalized, 0.0, 1.0);
 }
 
+float getFollowerNormalized(long rawCount) {
+  long clipped = constrain(rawCount, FOLLOWER_LOG_OPEN_COUNT, FOLLOWER_LOG_CLOSED_COUNT);
+
+  float normalized =
+    (float)(clipped - FOLLOWER_LOG_OPEN_COUNT) /
+    (float)(FOLLOWER_LOG_CLOSED_COUNT - FOLLOWER_LOG_OPEN_COUNT);
+
+  return constrain(normalized, 0.0, 1.0);
+}
+
 void parseForceLine(char *line) {
-  // Expected format from follower:
-  // F:fsrRaw,contact
-  // example: F:650,1
 
   if (line[0] != 'F' || line[1] != ':') return;
 
@@ -138,15 +146,46 @@ void parseForceLine(char *line) {
   *comma = '\0';
 
   char *fsrEnd = NULL;
-  char *forceEnd = NULL;
   long parsedFsrRaw = strtol(line + 2, &fsrEnd, 10);
-  long parsedForceMilli = strtol(comma + 1, &forceEnd, 10);
-  if (*fsrEnd != '\0' || *forceEnd != '\0') return;
+  if (*fsrEnd != '\0') return;
+
+  char *contactField = comma + 1;
+  char *nextComma = strchr(contactField, ',');
+  if (nextComma != NULL) *nextComma = '\0';
+
+  char *contactEnd = NULL;
+  long parsedContact = strtol(contactField, &contactEnd, 10);
+  if (*contactEnd != '\0') return;
 
   followerFsrRaw = constrain(parsedFsrRaw, 0, 1023);
-  int contactValue = constrain(parsedForceMilli, 0, 1);
+  int contactValue = constrain(parsedContact, 0, 1);
 
   followerContact = (contactValue == 1);
+
+  if (nextComma != NULL) {
+    char *followerField = nextComma + 1;
+    char *targetComma = strchr(followerField, ',');
+    if (targetComma != NULL) {
+      *targetComma = '\0';
+      char *targetField = targetComma + 1;
+      char *errorComma = strchr(targetField, ',');
+      if (errorComma != NULL) {
+        *errorComma = '\0';
+        char *errorField = errorComma + 1;
+        char *pwmComma = strchr(errorField, ',');
+        if (pwmComma != NULL) {
+          *pwmComma = '\0';
+          char *pwmField = pwmComma + 1;
+
+          followerCountRemote = strtol(followerField, NULL, 10);
+          followerTargetRemote = strtol(targetField, NULL, 10);
+          followerErrorRemote = strtol(errorField, NULL, 10);
+          followerPwmRemote = (int)strtol(pwmField, NULL, 10);
+        }
+      }
+    }
+  }
+
   receivedForcePacket = true;
 }
 
@@ -281,10 +320,7 @@ void applyForceFeedback(long rawCount) {
 
     applySignedMotorCommand(signedPwm);
 
-    // Estimate commanded duty
     feedbackDuty = feedbackPWM / 255.0;
-
-    // Estimate commanded motor torque
     motorTorqueCmd = MOTOR_TORQUE_CONSTANT_MODEL * feedbackDuty * feedbackDuty;
 
     // Estimate handle force:
@@ -313,28 +349,30 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(ENC_A), updateLeaderEncoder, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENC_B), updateLeaderEncoder, CHANGE);
 
-  Serial.println("Leader haptic teleop started");
-  Serial.println("New leader calibration:");
-  Serial.print("Open count = ");
-  Serial.println(LEADER_OPEN_COUNT);
-  Serial.print("Closed count = ");
-  Serial.println(LEADER_CLOSED_COUNT);
+  if (PLOTTER_MODE) {
+    Serial.println("leader_norm follower_norm contact wall feedback_scaled");
+  } else if (CSV_LOGGING) {
+    Serial.println("time_ms,leader_raw,leader_cmd,leader_norm,follower_raw,follower_norm,follower_target,follower_error,follower_pwm,fsr_raw,contact,wall_active,wall_count,penetration,feedback_pwm");
+  } else {
+    Serial.println("Leader haptic teleop started");
+    Serial.println("New leader calibration:");
+    Serial.print("Open count = ");
+    Serial.println(LEADER_OPEN_COUNT);
+    Serial.print("Closed count = ");
+    Serial.println(LEADER_CLOSED_COUNT);
+  }
 }
 
 void loop() {
-  // 1. Receive force from follower
+
   readForceFromFollower();
 
-  // 2. Read leader raw encoder position
   noInterrupts();
   long rawCount = leaderCount;
   interrupts();
 
-  // 3. Apply virtual wall haptic feedback to leader motor
   applyForceFeedback(rawCount);
 
-  // 4. Clamp position command at the wall so the follower does not keep
-  // closing after contact is detected.
   long commandRawCount = rawCount;
   if (virtualWallActive && rawCount > virtualWallCount) {
     commandRawCount = virtualWallCount;
@@ -350,7 +388,6 @@ void loop() {
   long leaderCmd = getLeaderCommand(heldCommandRawCount);
   float leaderNorm = getLeaderNormalized(heldCommandRawCount);
 
-  // 5. Send normalized leader position to follower
   static unsigned long lastSend = 0;
   if (millis() - lastSend >= 10) {
     linkSerial.print("L:");
@@ -358,9 +395,59 @@ void loop() {
     lastSend = millis();
   }
 
-  // 6. Print debug info
   static unsigned long lastPrint = 0;
-  if (millis() - lastPrint >= 100) {
+  if (millis() - lastPrint >= LOG_INTERVAL_MS) {
+    if (PLOTTER_MODE) {
+      Serial.print("leader_norm:");
+      Serial.print(leaderNorm, 5);
+      Serial.print(" follower_norm:");
+      Serial.print(getFollowerNormalized(followerCountRemote), 5);
+      Serial.print(" contact:");
+      Serial.print(followerContact ? 1 : 0);
+      Serial.print(" wall:");
+      Serial.print(virtualWallActive ? 1 : 0);
+      Serial.print(" feedback_scaled:");
+      Serial.println(feedbackPWM / 255.0, 5);
+
+      lastPrint = millis();
+      return;
+    }
+
+    if (CSV_LOGGING) {
+      Serial.print(millis());
+      Serial.print(",");
+      Serial.print(rawCount);
+      Serial.print(",");
+      Serial.print(leaderCmd);
+      Serial.print(",");
+      Serial.print(leaderNorm, 5);
+      Serial.print(",");
+      Serial.print(followerCountRemote);
+      Serial.print(",");
+      Serial.print(getFollowerNormalized(followerCountRemote), 5);
+      Serial.print(",");
+      Serial.print(followerTargetRemote);
+      Serial.print(",");
+      Serial.print(followerErrorRemote);
+      Serial.print(",");
+      Serial.print(followerPwmRemote);
+      Serial.print(",");
+      Serial.print(followerFsrRaw);
+      Serial.print(",");
+      Serial.print(followerContact ? 1 : 0);
+      Serial.print(",");
+      Serial.print(virtualWallActive ? 1 : 0);
+      Serial.print(",");
+      Serial.print(virtualWallCount);
+      Serial.print(",");
+      Serial.print(rawCount - virtualWallCount);
+      Serial.print(",");
+      Serial.println(feedbackPWM);
+
+      lastPrint = millis();
+      return;
+    }
+
     Serial.print("rawLeaderCount = ");
     Serial.print(rawCount);
 

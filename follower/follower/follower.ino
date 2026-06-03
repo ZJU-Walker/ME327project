@@ -1,7 +1,6 @@
 #include <SoftwareSerial.h>
 
 // Communication with leader
-// Follower receives leader position on D10, sends force on D11
 SoftwareSerial linkSerial(10, 11);  // RX=D10, TX=D11
 
 // Follower encoder pins
@@ -22,11 +21,6 @@ const int MOVE_START_BAND = 20;
 const int MOVE_STOP_BAND = 8;
 const int MIN_PWM = 50;
 const int MAX_PWM = 210;
-
-// Absolute command mapping.
-// Leader sends L:0 at open and L:1000 at closed.
-// Boot with the follower at the closed mechanical position so count 0
-// matches closed. Opening should move in the negative encoder direction.
 const long LEADER_CMD_OPEN = 0;
 const long LEADER_CMD_CLOSED = 1000;
 const long FOLLOWER_OPEN_COUNT = -1200;
@@ -54,6 +48,10 @@ unsigned long lastLeaderCommandTime = 0;
 unsigned long lastControlTime = 0;
 long lastFollowerForVelocity = 0;
 bool followerMotorActive = false;
+long telemetryFollowerCount = 0;
+long telemetryTargetCount = 0;
+long telemetryError = 0;
+int telemetryPwm = 0;
 
 const int8_t deltaTable[16] = {
   0, -1,  1,  0,
@@ -63,7 +61,6 @@ const int8_t deltaTable[16] = {
 };
 
 // Binary contact detection.
-// With INPUT_PULLUP, no contact is high ADC and contact is lower ADC.
 const int CONTACT_RAW_THRESHOLD = 920;
 const byte CONTACT_WINDOW_SIZE = 4;
 const byte CONTACT_ON_COUNT = 2;
@@ -74,7 +71,7 @@ byte contactWindow[CONTACT_WINDOW_SIZE];
 byte contactWindowIndex = 0;
 byte contactWindowSum = 0;
 
-char rxBuffer[32];
+char rxBuffer[64];
 byte rxIndex = 0;
 
 long roundedFloatToLong(float value) {
@@ -132,9 +129,6 @@ void updateForceSensor() {
 }
 
 void parseLeaderLine(char *line) {
-  // Expected format from leader:
-  // L:absoluteCommand
-  // example: L:438
 
   if (line[0] != 'L' || line[1] != ':') return;
 
@@ -198,7 +192,15 @@ void sendForceToLeader() {
   linkSerial.print("F:");
   linkSerial.print(fsrRaw);
   linkSerial.print(",");
-  linkSerial.println(contactDetected ? 1 : 0);
+  linkSerial.print(contactDetected ? 1 : 0);
+  linkSerial.print(",");
+  linkSerial.print(telemetryFollowerCount);
+  linkSerial.print(",");
+  linkSerial.print(telemetryTargetCount);
+  linkSerial.print(",");
+  linkSerial.print(telemetryError);
+  linkSerial.print(",");
+  linkSerial.println(telemetryPwm);
 }
 
 void setup() {
@@ -207,10 +209,6 @@ void setup() {
 
   pinMode(ENC_A, INPUT_PULLUP);
   pinMode(ENC_B, INPUT_PULLUP);
-
-  // No-resistor FSR connection:
-  // FSR one side -> A0
-  // FSR other side -> GND
   pinMode(FSR_PIN, INPUT_PULLUP);
 
   pinMode(pwmPin, OUTPUT);
@@ -302,6 +300,11 @@ void loop() {
       analogWrite(pwmPin, 0);
     }
 
+    telemetryFollowerCount = currentFollower;
+    telemetryTargetCount = targetFollower;
+    telemetryError = error;
+    telemetryPwm = pwm;
+
     lastFollowerForVelocity = currentFollower;
     lastControlTime = now;
 
@@ -344,9 +347,8 @@ void loop() {
     }
   }
 
-  // Send binary contact back to leader at 200 Hz
   static unsigned long lastForceSend = 0;
-  if (millis() - lastForceSend >= 5) {
+  if (millis() - lastForceSend >= 20) {
     sendForceToLeader();
     lastForceSend = millis();
   }
